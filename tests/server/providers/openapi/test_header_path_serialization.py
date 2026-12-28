@@ -434,9 +434,7 @@ def test_path_content_json_preserves_path_safety_checks() -> None:
             "https://api.example.com",
             path_json={"key"},
         )
-    slash_director = RequestDirector(
-        SchemaPath.from_dict({}), allow_path_slashes=True
-    )
+    slash_director = RequestDirector(SchemaPath.from_dict({}), allow_path_slashes=True)
     with pytest.raises(ValueError, match="dot segments"):
         slash_director._build_url(
             "/stock/{key}",
@@ -444,3 +442,83 @@ def test_path_content_json_preserves_path_safety_checks() -> None:
             "https://api.example.com",
             path_json={"key"},
         )
+
+
+async def test_path_content_json_nullable_missing_and_non_nullable_rejected() -> None:
+    nullable_spec = make_spec(
+        [
+            {
+                "name": "key",
+                "in": "path",
+                "required": True,
+                "content": {
+                    "application/json": {"schema": {"type": ["string", "null"]}}
+                },
+            }
+        ],
+        path="/stock/{key}",
+    )
+    with pytest.raises(Exception, match="Missing required arguments: key"):
+        await call_and_capture(nullable_spec, {})
+
+    required_spec = make_spec(
+        [
+            {
+                "name": "key",
+                "in": "path",
+                "required": True,
+                "content": {"application/json": {"schema": {"type": "string"}}},
+            }
+        ],
+        path="/stock/{key}",
+    )
+    with pytest.raises(Exception, match="Missing required arguments: key"):
+        await call_and_capture(required_spec, {"key": None})
+
+
+@pytest.mark.parametrize(
+    "schema,uri_value,expected_path",
+    [
+        ({"type": "integer"}, "42", "/stock/42"),
+        ({"type": "string"}, "42", '/stock/"42"'),
+        ({"type": ["integer", "null"]}, "null", "/stock/null"),
+    ],
+    ids=["integer", "string", "nullable_integer_null"],
+)
+async def test_path_content_json_resource_template_preserves_schema_types(
+    schema: dict[str, Any], uri_value: str, expected_path: str
+) -> None:
+    from fastmcp.server.providers.openapi import MCPType, RouteMap
+
+    spec = make_spec(
+        [
+            {
+                "name": "key",
+                "in": "path",
+                "required": True,
+                "content": {"application/json": {"schema": schema}},
+            }
+        ],
+        path="/stock/{key}",
+    )
+    requests: list[httpx2.Request] = []
+
+    def capture(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json={"ok": True})
+
+    async with httpx2.AsyncClient(
+        base_url="https://example.test", transport=httpx2.MockTransport(capture)
+    ) as http_client:
+        server = FastMCP.from_openapi(
+            openapi_spec=spec,
+            client=http_client,
+            route_maps=[RouteMap(mcp_type=MCPType.RESOURCE_TEMPLATE)],
+        )
+        async with Client(server) as client:
+            templates = await client.list_resource_templates()
+            assert len(templates) == 1
+            await client.read_resource(f"resource://get_items/{uri_value}")
+
+    assert len(requests) == 1
+    assert unquote(requests[0].url.raw_path.decode()) == expected_path

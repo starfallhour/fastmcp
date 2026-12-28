@@ -35,6 +35,7 @@ from fastmcp.utilities.logging import get_logger
 from fastmcp.utilities.openapi import HTTPRoute
 from fastmcp.utilities.openapi.director import (
     RequestDirector,
+    _coerce_json_path_param,
     _missing_path_arguments,
     _prepare_parameter_map,
 )
@@ -637,14 +638,24 @@ class OpenAPIResourceTemplate(ResourceTemplate):
                 continue
             argument_name = _path_argument_name(self._route, parameter.name)
             if parameter.name in params:
-                arguments[argument_name] = params[parameter.name]
+                arguments[argument_name] = _coerce_json_path_param(
+                    self._route,
+                    argument_name,
+                    parameter.content_type,
+                    params[parameter.name],
+                )
                 continue
             # The matcher keys params by the sanitized group name; try that
             # for parameter names the URI grammar allows but Python does not
             # (e.g. `{$top}` matches as `_top`).
             normalized_name = template_param_key(parameter.name)
             if normalized_name in params:
-                arguments[argument_name] = params[normalized_name]
+                arguments[argument_name] = _coerce_json_path_param(
+                    self._route,
+                    argument_name,
+                    parameter.content_type,
+                    params[normalized_name],
+                )
 
         return OpenAPIResource(
             client=self._client,

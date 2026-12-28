@@ -441,6 +441,53 @@ def _prepare_parameter_map(
     return prepared, parameter_map
 
 
+def _make_arg_validator(
+    route: HTTPRoute,
+) -> tuple[Validator, dict[str, Any], Any]:
+    """Build a validator for flattened route arguments from the normalized input schema."""
+    schema = route.flat_param_schema
+    if not schema:
+        schema, _ = _combine_schemas_and_map_params(route)
+    return (
+        Draft202012Validator(schema),
+        schema.get("properties", {}),
+        schema.get("additionalProperties", False),
+    )
+
+
+def _arg_accepts_null(
+    arg_name: str,
+    validator: Validator,
+    properties: dict[str, Any],
+    extra: Any,
+) -> bool:
+    property_schema = properties.get(arg_name, extra)
+    return validator.evolve(schema=property_schema).is_valid(None)
+
+
+def _coerce_json_path_param(
+    route: HTTPRoute,
+    arg_name: str,
+    content_type: str | None,
+    value: Any,
+) -> Any:
+    """Decode matched URI template strings for non-string JSON-content path params."""
+    if not isinstance(value, str) or not _is_json_media_type(content_type):
+        return value
+    validator, properties, _ = _make_arg_validator(route)
+    property_schema = properties.get(arg_name)
+    if property_schema is None:
+        return value
+    arg_validator = validator.evolve(schema=property_schema)
+    if arg_validator.is_valid(value):
+        return value
+    try:
+        parsed = _json.loads(value)
+    except ValueError:
+        return value
+    return parsed if arg_validator.is_valid(parsed) else value
+
+
 def _missing_path_arguments(
     route: HTTPRoute,
     parameter_map: dict[str, dict[str, str]],
@@ -449,23 +496,37 @@ def _missing_path_arguments(
     """Name the arguments for declared path parameters that have no value.
 
     A path parameter is satisfied when any argument mapped to it is present and
-    not None; `build` drops None path values, so null counts as missing. Only
-    parameters that appear in the path template and that the caller can supply
-    through the parameter map are checked. A template placeholder with no
-    declared parameter is a spec fault, which `build` still reports.
+    not None, or explicitly None for a JSON-content path parameter whose schema
+    permits null. Only parameters that appear in the path template and that the
+    caller can supply through the parameter map are checked. A template
+    placeholder with no declared parameter is a spec fault, which `build` still
+    reports.
     """
     template_names = set(_PATH_TEMPLATE_PARAM.findall(route.path))
     aliases: dict[str, list[str]] = {}
     for arg_name, mapping in parameter_map.items():
         if mapping["location"] == "path":
             aliases.setdefault(mapping["openapi_name"], []).append(arg_name)
+    null_state: tuple[Validator, dict[str, Any], Any] | None = None
     missing = []
     for param in route.parameters:
         if param.location != "path" or param.name not in template_names:
             continue
         names = aliases.get(param.name)
-        if names and all(arguments.get(name) is None for name in names):
-            missing.append(names[0])
+        if not names:
+            continue
+        if any(arguments.get(name) is not None for name in names):
+            continue
+        if _is_json_media_type(param.content_type):
+            explicit_nulls = [
+                name for name in names if name in arguments and arguments[name] is None
+            ]
+            if explicit_nulls:
+                if null_state is None:
+                    null_state = _make_arg_validator(route)
+                if any(_arg_accepts_null(name, *null_state) for name in explicit_nulls):
+                    continue
+        missing.append(names[0])
     return missing
 
 
@@ -751,8 +812,7 @@ class RequestDirector:
         json_param_keys = {
             (p.location, p.name)
             for p in route.parameters
-            if p.location in {"query", "path"}
-            and _is_json_media_type(p.content_type)
+            if p.location in {"query", "path"} and _is_json_media_type(p.content_type)
         }
         null_validator: Validator | None = None
         null_properties: dict[str, Any] = {}
@@ -789,14 +849,12 @@ class RequestDirector:
                 if not (is_json_param or is_json_body):
                     continue
                 if null_validator is None:
-                    schema = route.flat_param_schema
-                    if not schema:
-                        schema, _ = _combine_schemas_and_map_params(route)
-                    null_validator = Draft202012Validator(schema)
-                    null_properties = schema.get("properties", {})
-                    null_extra = schema.get("additionalProperties", False)
-                property_schema = null_properties.get(arg_name, null_extra)
-                if not null_validator.evolve(schema=property_schema).is_valid(None):
+                    null_validator, null_properties, null_extra = _make_arg_validator(
+                        route
+                    )
+                if not _arg_accepts_null(
+                    arg_name, null_validator, null_properties, null_extra
+                ):
                     continue
 
             # Query and cookie serialization expands an object into
